@@ -10,6 +10,10 @@ import threading
 from .contracts import (
     CommitReceipt,
     IdempotencyConflictError,
+    INGEST_SESSION_TERMINAL_STATUSES,
+    IngestSessionConflict,
+    IngestSessionFinalized,
+    IngestSessionNotFound,
     LedgerStats,
     RevisionConflictError,
     RevisionNotFoundError,
@@ -28,6 +32,19 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS withdrawn_modules (withdrawal_key TEXT PRIMARY KEY, "
     "batch_key TEXT NOT NULL, housing_id TEXT NOT NULL, revision_id INTEGER NOT NULL, "
     "delta_json TEXT NOT NULL, withdrawn_ts INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS ingest_sessions (session_id TEXT PRIMARY KEY, "
+    "batch_key TEXT NOT NULL, cutoff_ts INTEGER NOT NULL, expected_revision INTEGER NOT NULL, "
+    "cip_stage INTEGER NOT NULL DEFAULT 0, committed_ts INTEGER NOT NULL DEFAULT 0, "
+    "combine_policy TEXT NOT NULL DEFAULT 'auto', status TEXT NOT NULL, "
+    "created_ts INTEGER NOT NULL, updated_ts INTEGER NOT NULL, chunk_count INTEGER NOT NULL DEFAULT 0, "
+    "raw_frame_count INTEGER NOT NULL DEFAULT 0, pad_count INTEGER NOT NULL DEFAULT 0, "
+    "canonical_digest TEXT, final_revision INTEGER, result_json TEXT)",
+    "CREATE TABLE IF NOT EXISTS ingest_chunks (session_id TEXT NOT NULL, "
+    "chunk_id TEXT NOT NULL, chunk_index INTEGER, frame_count INTEGER NOT NULL, "
+    "pad_count INTEGER NOT NULL, payload_digest TEXT NOT NULL, received_ts INTEGER NOT NULL, "
+    "frames_json TEXT NOT NULL, PRIMARY KEY (session_id, chunk_id))",
+    "CREATE INDEX IF NOT EXISTS idx_ingest_chunks_order "
+    "ON ingest_chunks(session_id, chunk_index)",
 )
 
 
@@ -113,6 +130,244 @@ class MembraneWalStore:
                 "SELECT summary_json, status FROM permeate_commits WHERE batch_key = ?", (batch_key,)
             ).fetchone()
             return None if row is None else {"status": str(row["status"]), "summary": json.loads(str(row["summary_json"]))}
+
+    # ------------------------------------------------------------------
+    # Resumable ingest checkpoint sessions (transport-level, no ledger rev)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _session_row_to_dict(row: sqlite3.Row) -> dict[str, object]:
+        return {
+            "session_id": str(row["session_id"]),
+            "batch_key": str(row["batch_key"]),
+            "cutoff_ts": int(row["cutoff_ts"]),
+            "expected_revision": int(row["expected_revision"]),
+            "cip_stage": int(row["cip_stage"]),
+            "committed_ts": int(row["committed_ts"]),
+            "combine_policy": str(row["combine_policy"]),
+            "status": str(row["status"]),
+            "created_ts": int(row["created_ts"]),
+            "updated_ts": int(row["updated_ts"]),
+            "chunk_count": int(row["chunk_count"]),
+            "raw_frame_count": int(row["raw_frame_count"]),
+            "pad_count": int(row["pad_count"]),
+            "canonical_digest": None if row["canonical_digest"] is None else str(row["canonical_digest"]),
+            "final_revision": None if row["final_revision"] is None else int(row["final_revision"]),
+            "result_json": None if row["result_json"] is None else str(row["result_json"]),
+        }
+
+    def get_ingest_session(self, session_id: str) -> dict[str, object] | None:
+        """Return a persisted resumable ingest session, or `None` after restart miss."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM ingest_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            return None if row is None else self._session_row_to_dict(row)
+
+    def create_ingest_session(
+        self,
+        *,
+        session_id: str,
+        batch_key: str,
+        cutoff_ts: int,
+        expected_revision: int,
+        cip_stage: int = 0,
+        committed_ts: int = 0,
+        combine_policy: str = "auto",
+        created_ts: int = 0,
+    ) -> tuple[dict[str, object], bool]:
+        """Create a checkpoint session idempotently; return `(session, created)`."""
+        if not session_id or not str(session_id).strip():
+            raise ValueError("session_id must be non-empty")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM ingest_sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if existing is not None:
+                    old = self._session_row_to_dict(existing)
+                    spec = {
+                        "batch_key": batch_key,
+                        "cutoff_ts": int(cutoff_ts),
+                        "expected_revision": int(expected_revision),
+                        "cip_stage": int(cip_stage),
+                        "committed_ts": int(committed_ts),
+                        "combine_policy": combine_policy,
+                    }
+                    for key, value in spec.items():
+                        if old.get(key) != value:
+                            raise IngestSessionConflict(
+                                f"ingest session '{session_id}' reused with conflicting {key}: "
+                                f"persisted={old.get(key)!r} request={value!r}"
+                            )
+                    self._conn.execute("COMMIT")
+                    return old, False
+                self._conn.execute(
+                    "INSERT INTO ingest_sessions VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, 0, 0, 0, NULL, NULL, NULL)",
+                    (
+                        session_id, batch_key, int(cutoff_ts), int(expected_revision),
+                        int(cip_stage), int(committed_ts), combine_policy,
+                        int(created_ts), int(created_ts),
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        session = self.get_ingest_session(session_id)
+        assert session is not None
+        return session, True
+
+    def put_ingest_chunk(
+        self,
+        *,
+        session_id: str,
+        chunk_id: str,
+        chunk_index: int | None,
+        frames_json: str,
+        frame_count: int,
+        pad_count: int,
+        payload_digest: str,
+        received_ts: int = 0,
+    ) -> tuple[dict[str, object], dict[str, object], bool]:
+        """Persist one chunk atomically and idempotently.
+
+        Returns `(chunk_row, session_row, stored_new)`. Re-sending the same
+        `(session_id, chunk_id)` with the same digest is a no-op replay.
+        """
+        if not chunk_id or not str(chunk_id).strip():
+            raise ValueError("chunk_id must be non-empty")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                session_row = self._conn.execute(
+                    "SELECT * FROM ingest_sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if session_row is None:
+                    raise IngestSessionNotFound(f"ingest session '{session_id}' not found")
+                session = self._session_row_to_dict(session_row)
+                existing_chunk = self._conn.execute(
+                    "SELECT * FROM ingest_chunks WHERE session_id = ? AND chunk_id = ?",
+                    (session_id, chunk_id),
+                ).fetchone()
+                if existing_chunk is not None:
+                    if str(existing_chunk["payload_digest"]) != payload_digest:
+                        raise IngestSessionConflict(
+                            f"chunk '{chunk_id}' of session '{session_id}' reused with different content"
+                        )
+                    self._conn.execute("COMMIT")
+                    chunk = {
+                        "session_id": session_id,
+                        "chunk_id": chunk_id,
+                        "chunk_index": None if existing_chunk["chunk_index"] is None else int(existing_chunk["chunk_index"]),
+                        "frame_count": int(existing_chunk["frame_count"]),
+                        "pad_count": int(existing_chunk["pad_count"]),
+                        "payload_digest": str(existing_chunk["payload_digest"]),
+                        "received_ts": int(existing_chunk["received_ts"]),
+                        "frames_json": str(existing_chunk["frames_json"]),
+                    }
+                    return chunk, session, False
+                if session["status"] in INGEST_SESSION_TERMINAL_STATUSES:
+                    raise IngestSessionFinalized(
+                        f"ingest session '{session_id}' is already finalized "
+                        f"(status={session['status']}); re-send via batch replay"
+                    )
+                self._conn.execute(
+                    "INSERT INTO ingest_chunks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        session_id, chunk_id,
+                        None if chunk_index is None else int(chunk_index),
+                        int(frame_count), int(pad_count), payload_digest,
+                        int(received_ts), frames_json,
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE ingest_sessions SET chunk_count = chunk_count + 1, "
+                    "raw_frame_count = raw_frame_count + ?, pad_count = pad_count + ?, "
+                    "updated_ts = ? WHERE session_id = ?",
+                    (int(frame_count), int(pad_count), int(received_ts), session_id),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        updated = self.get_ingest_session(session_id)
+        assert updated is not None
+        return (
+            {
+                "session_id": session_id, "chunk_id": chunk_id,
+                "chunk_index": chunk_index, "frame_count": int(frame_count),
+                "pad_count": int(pad_count), "payload_digest": payload_digest,
+                "received_ts": int(received_ts), "frames_json": frames_json,
+            },
+            updated,
+            True,
+        )
+
+    def list_ingest_chunks(self, session_id: str) -> list[dict[str, object]]:
+        """Return all persisted chunks in canonical reconstruction order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM ingest_chunks WHERE session_id = ? "
+                "ORDER BY CASE WHEN chunk_index IS NULL THEN 1 ELSE 0 END, chunk_index, rowid",
+                (session_id,),
+            ).fetchall()
+            return [
+                {
+                    "chunk_id": str(r["chunk_id"]),
+                    "chunk_index": None if r["chunk_index"] is None else int(r["chunk_index"]),
+                    "frame_count": int(r["frame_count"]),
+                    "pad_count": int(r["pad_count"]),
+                    "payload_digest": str(r["payload_digest"]),
+                    "received_ts": int(r["received_ts"]),
+                    "frames_json": str(r["frames_json"]),
+                }
+                for r in rows
+            ]
+
+    def complete_ingest_session(
+        self,
+        session_id: str,
+        *,
+        status: str,
+        canonical_digest: str | None,
+        final_revision: int | None,
+        result_json: str,
+        updated_ts: int = 0,
+    ) -> dict[str, object]:
+        """Mark a session finalized (or empty) and persist its receipt for replay."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    "UPDATE ingest_sessions SET status = ?, canonical_digest = ?, "
+                    "final_revision = ?, result_json = ?, updated_ts = ? WHERE session_id = ?",
+                    (status, canonical_digest, final_revision, result_json, int(updated_ts), session_id),
+                )
+                if cur.rowcount == 0:
+                    raise IngestSessionNotFound(f"ingest session '{session_id}' not found")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        session = self.get_ingest_session(session_id)
+        assert session is not None
+        return session
+
+    def list_ingest_sessions(self, status: str | None = None) -> list[dict[str, object]]:
+        """List checkpoint sessions (used by recovery/inspection tooling)."""
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM ingest_sessions ORDER BY created_ts, session_id"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM ingest_sessions WHERE status = ? ORDER BY created_ts, session_id",
+                    (status,),
+                ).fetchall()
+            return [self._session_row_to_dict(r) for r in rows]
 
     def commit_batch(
         self, batch_key: str, expected_revision: int, payload_digest: str, sample_count: int,

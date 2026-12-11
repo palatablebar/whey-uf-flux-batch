@@ -10,5 +10,11 @@
   "drift_alert_threshold": 0.35,
   "http_host": "127.0.0.1",
   "http_port": 8000,
-  "db_path": ":memory:"
+  "db_path": ":memory:",
+  "combine_policy": "auto",
+  "combine_min_samples_per_skid": 3,
+  "combine_cip_window_seconds": 86400,
+  "combine_feature_sigma": 4.0,
+  "combine_target_sigma": 4.0,
+  "combine_variance_ratio_max": 8.0
 }

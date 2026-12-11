@@ -24,20 +24,24 @@ Execute the bundled CLI workflows to inspect deterministic commits, memory-bound
 PYTHONPATH=src python3 -m whey_uf_flux_batch demo
 PYTHONPATH=src python3 -m whey_uf_flux_batch bench --items 240 --batches 8
 PYTHONPATH=src python3 -m whey_uf_flux_batch fault-replay
+PYTHONPATH=src python3 -m whey_uf_flux_batch resume-replay --items 48
 PYTHONPATH=src python3 -m whey_uf_flux_batch serve --host 127.0.0.1 --port 8000
 ```
 
+`resume-replay` end-to-end verifies flash-disconnect restart recovery (pre-restart chunks counted in the final estimate), concurrent shuffled chunk parity with the whole batch, idempotent flush-placeholder re-sends that never touch the ledger, and the system-decided concentrated/dilute skid combine scope with its receipt basis. The full wire contract lives in [docs/RESUME_CONTRACT.md](docs/RESUME_CONTRACT.md).
+
 ## Architecture & Domain Modules
 
-The codebase is organized under `src/whey_uf_flux_batch/` as seven physically isolated domain subpackages plus top-level orchestration (`pipeline.py`, `http_api.py`, `cli.py`):
+The codebase is organized under `src/whey_uf_flux_batch/` as eight physically isolated domain subpackages plus top-level orchestration (`pipeline.py`, `http_api.py`, `cli.py`):
 
-- `permeate_lot_slice`: Ingests UF spiral-wound telemetry (`tmp_bar`, `crossflow_ms`, `protein_solids_pct`, `feed_temp_c`, `flux_decay_lmh`), enforces causal CIP-cycle timestamp cutoffs, strips flush-line padding masks and non-finite sensor readings, and assigns canonical `(skid_bank, housing_id, tick_id)` shard order.
+- `permeate_lot_slice`: Ingests UF spiral-wound telemetry (`tmp_bar`, `crossflow_ms`, `protein_solids_pct`, `feed_temp_c`, `flux_decay_lmh`), enforces causal CIP-cycle timestamp cutoffs, strips flush-line padding masks (including re-sent placeholder aliases) and non-finite sensor readings, and assigns canonical `(skid_bank, housing_id, tick_id)` shard order.
 - `flux_decay_norm`: Performs midrange-anchored shift-invariant feature standardization using exact integer moment shifting to resist high-offset pressure/temperature bias, with zero-variance and empty-housing safe guards.
 - `module_shard_merge`: Executes fixed-point integer (`10^12` micro-flux units) associative reduction for exact bit-level parity across single-item, micro-batch, full-batch, shuffled, sharded, and padded execution, plus exact late-housing retraction deltas.
 - `fouling_grad_sched`: Accumulates staged micro-batch gradients into a Polyak-averaged linear flux-decay weight vector with L2 norm clipping, CIP-cycle learning-rate decay, revision fencing, and atomic staged-buffer discard upon rollback.
 - `gel_layer_gate`: Monitors cross-batch concentration-polarization gel-layer drift with shift-stabilized exponential housing weighting, outlier-housing quarantine, and membrane-revision fencing.
-- `membrane_wal_store`: Persists `membrane_revisions`, `permeate_commits`, and `withdrawn_modules` in SQLite WAL mode with `BEGIN IMMEDIATE` optimistic revision checks, idempotent batch-key replay/conflict detection, late withdrawal, and version rollback.
+- `membrane_wal_store`: Persists `membrane_revisions`, `permeate_commits`, and `withdrawn_modules` in SQLite WAL mode with `BEGIN IMMEDIATE` optimistic revision checks, idempotent batch-key replay/conflict detection, late withdrawal, and version rollback; also stores resumable `ingest_sessions`/`ingest_chunks` checkpoints.
 - `flux_parity_audit`: Verifies six-mode numerical equivalence, executes rollback and late-withdrawal fault replays, and benchmarks throughput, P95 latency, and `tracemalloc` peak heap growth.
+- `resumable_ingest`: Checkpoint-resumable chunk coordination (`ResumableIngestService`), tolerant resume-envelope parsing, and the deterministic `CombineScopePlanner` that decides `combined` vs per-skid `separate` accounting for concentrated/dilute skids and emits the receipt basis. Compatibility entry points are `whey_uf_flux_batch.resume` and `whey_uf_flux_batch.checkpoint`.
 
 ## HTTP API & Configuration
 
@@ -45,7 +49,8 @@ Runtime defaults live in `config/defaults.json` and can be overridden via CLI fl
 
 - `GET /healthz`: Liveness and active membrane revision check.
 - `GET /routes`: Machine-readable list of registered endpoints.
-- `POST /api/v1/membranes/commit`: Ingest a telemetry lot with `batch_key`, `cutoff_ts`, `expected_revision`, and `frames`.
+- `POST /api/v1/membranes/commit`: Ingest a telemetry lot with `batch_key`, `cutoff_ts`, `expected_revision`, and `frames`; the same endpoint accepts a resume envelope (`session_id`/`resume_key`/`upload_id`, `chunk_index`, `total_chunks`, `final`) for checkpoint-continued chunk delivery after a restart.
+- `POST /api/v1/membranes/ingest/sessions`, `POST /api/v1/membranes/ingest/chunks`, `POST /api/v1/membranes/ingest/finalize`, `GET /api/v1/membranes/ingest/sessions/{id}`: Durable resumable upload protocol with idempotent concurrent/out-of-order chunks and the system-decided combine-scope receipt (`combine.scope`/`combine.decision`/`combine.basis`). See [docs/RESUME_CONTRACT.md](docs/RESUME_CONTRACT.md).
 - `GET /api/v1/membranes/state`: Inspect active revision, Polyak weights, scaling profile, quarantine set, and ledger counters.
 - `POST /api/v1/membranes/rollback`: Roll back to a historical `target_revision` while atomically fencing downstream scaling, gradient, and drift state.
 - `POST /api/v1/membranes/parity`: Run an on-demand six-mode parity verification against submitted or synthetic frames.

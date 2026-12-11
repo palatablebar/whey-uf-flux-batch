@@ -17,6 +17,32 @@ class RevisionNotFoundError(KeyError):
     """Raised when a requested historical membrane revision does not exist."""
 
 
+class IngestSessionError(RuntimeError):
+    """Base class for resumable ingest session failures."""
+
+
+class IngestSessionNotFound(IngestSessionError, KeyError):
+    """Raised when a resumable ingest session id is unknown after restart."""
+
+
+class IngestSessionConflict(IngestSessionError):
+    """Raised when a session/chunk key is reused with incompatible content."""
+
+
+class IngestSessionFinalized(IngestSessionError):
+    """Raised when a finalized session receives a new, unknown chunk."""
+
+
+# Terminal ingest-session statuses: no new chunks may be appended.
+INGEST_SESSION_OPEN = "OPEN"
+INGEST_SESSION_FINALIZING = "FINALIZING"
+INGEST_SESSION_COMMITTED = "COMMITTED"
+INGEST_SESSION_EMPTY = "EMPTY"
+INGEST_SESSION_TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {INGEST_SESSION_COMMITTED, INGEST_SESSION_EMPTY}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class RevisionSnapshot:
     """Persisted checkpoint row from `membrane_revisions`."""

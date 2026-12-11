@@ -6,7 +6,8 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-from typing import Iterable
+import threading
+from typing import TYPE_CHECKING, Iterable
 
 from whey_uf_flux_batch.flux_decay_norm.contracts import HousingScaleProfile
 from whey_uf_flux_batch.flux_decay_norm.service import FluxDecayNormalizer, merge_scale_profiles
@@ -19,6 +20,9 @@ from whey_uf_flux_batch.module_shard_merge.contracts import HousingPartialSum, M
 from whey_uf_flux_batch.module_shard_merge.service import ModuleShardMerger, apply_housing_retraction
 from whey_uf_flux_batch.permeate_lot_slice.contracts import PermeateFrame
 from whey_uf_flux_batch.permeate_lot_slice.service import PermeateLotSlicer
+
+if TYPE_CHECKING:
+    from whey_uf_flux_batch.resumable_ingest.service import ResumableIngestService
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +39,13 @@ class PipelineConfig:
     quarantine_mad_sigma: float = 3.5
     drift_alert_threshold: float = 0.35
     db_path: str = ":memory:"
+    # System-decided combine scope (concentrate skid vs dilute skid).
+    combine_policy: str = "auto"
+    combine_min_samples_per_skid: int = 3
+    combine_cip_window_seconds: int = 86_400
+    combine_feature_sigma: float = 4.0
+    combine_target_sigma: float = 4.0
+    combine_variance_ratio_max: float = 8.0
 
 
 def load_default_config(config_path: Path | None = None) -> PipelineConfig:
@@ -52,6 +63,12 @@ def load_default_config(config_path: Path | None = None) -> PipelineConfig:
         quarantine_mad_sigma=float(raw.get("quarantine_mad_sigma", 3.5)),  # type: ignore[arg-type]
         drift_alert_threshold=float(raw.get("drift_alert_threshold", 0.35)),  # type: ignore[arg-type]
         db_path=os.environ.get("WHEY_UF_DB_PATH", str(raw.get("db_path", ":memory:"))),
+        combine_policy=str(raw.get("combine_policy", "auto")),
+        combine_min_samples_per_skid=int(raw.get("combine_min_samples_per_skid", 3)),  # type: ignore[arg-type]
+        combine_cip_window_seconds=int(raw.get("combine_cip_window_seconds", 7200)),  # type: ignore[arg-type]
+        combine_feature_sigma=float(raw.get("combine_feature_sigma", 4.0)),  # type: ignore[arg-type]
+        combine_target_sigma=float(raw.get("combine_target_sigma", 4.0)),  # type: ignore[arg-type]
+        combine_variance_ratio_max=float(raw.get("combine_variance_ratio_max", 8.0)),  # type: ignore[arg-type]
     )
 
 
@@ -80,7 +97,33 @@ class WheyUfFluxPipeline:
             self._normalizer.active_profile.to_dict(),
             self._gate.snapshot().to_dict(),
         )
+        self._state_lock = threading.RLock()
+        self._resume_service: ResumableIngestService | None = None
         self._sync_from_ledger_head()
+
+    @property
+    def config(self) -> PipelineConfig:
+        """Immutable runtime configuration."""
+        return self._config
+
+    @property
+    def store(self) -> MembraneWalStore:
+        """Durable WAL ledger (also backs resumable ingest checkpoints)."""
+        return self._store
+
+    @property
+    def state_lock(self) -> threading.RLock:
+        """Reentrant lock serializing in-memory pipeline state transitions."""
+        return self._state_lock
+
+    @property
+    def resume(self) -> ResumableIngestService:
+        """Lazily created checkpoint-resume coordinator bound to this pipeline."""
+        if self._resume_service is None:
+            from whey_uf_flux_batch.resumable_ingest.service import ResumableIngestService
+
+            self._resume_service = ResumableIngestService(self)
+        return self._resume_service
 
     def _sync_from_ledger_head(self) -> None:
         head_rev = self._store.active_revision()
@@ -124,52 +167,232 @@ class WheyUfFluxPipeline:
         expected_revision: int,
         cip_stage: int = 0,
         committed_ts: int = 0,
+        *,
+        session_id: str | None = None,
+        resume_key: str | None = None,
+        upload_id: str | None = None,
+        chunk_id: str | None = None,
+        chunk_index: int | None = None,
+        total_chunks: int | None = None,
+        resume_finalize: bool = False,
+        combine_policy: str | None = None,
     ) -> dict[str, object]:
-        """Deterministically slice, scale, reduce, step, gate, and persist a telemetry lot."""
-        sliced = self._slicer.slice_lot(raw_frames, cutoff_ts=cutoff_ts)
-        prior_prof, prior_sched, prior_gate = (
-            self._normalizer.active_profile, self._scheduler.snapshot(), self._gate.snapshot()
+        """Deterministically slice, scale, reduce, step, gate, and persist a telemetry lot.
+
+        Resume envelope kwargs (``session_id``/``resume_key``/``upload_id`` plus
+        optional ``chunk_*``/``resume_finalize``) route the *existing* commit
+        interface through durable checkpoint sessions so a flash disconnect can
+        be resumed after restart without losing pre-restart chunks.
+        """
+        resume_sid = session_id or resume_key or upload_id
+        is_resume_envelope = (
+            resume_sid is not None
+            or chunk_id is not None
+            or chunk_index is not None
+            or total_chunks is not None
+            or resume_finalize
         )
-        prior_rev = self.active_revision
-        next_prof = merge_scale_profiles(
-            prior_prof, self._normalizer.fit_profile(sliced.frames, prior_rev),
-            prior_rev + 1, self._config.min_variance_floor,
-        )
-        scaled = self._normalizer.transform_frames(sliced.frames, profile=_retag_profile(next_prof, prior_rev))
-        summary = self._merger.reduce_samples(scaled, prior_sched.active_weights, prior_sched.active_bias, prior_rev)
-        try:
-            self._scheduler.stage_summary(summary)
-            step = self._scheduler.commit_step(prior_rev + 1, cip_stage=cip_stage)
-            decision = self._gate.evaluate_summary(summary, prior_rev + 1)
-            receipt = self._store.commit_batch(
-                batch_key, expected_revision, sliced.payload_digest, summary.sample_count,
-                summary.to_dict(), step.snapshot.to_dict(), next_prof.to_dict(),
-                self._gate.snapshot().to_dict(), committed_ts,
+        if is_resume_envelope:
+            return self.resume.handle_commit_envelope(
+                batch_key=batch_key,
+                raw_frames=raw_frames,
+                cutoff_ts=cutoff_ts,
+                expected_revision=expected_revision,
+                cip_stage=cip_stage,
+                committed_ts=committed_ts,
+                session_id=resume_sid,
+                chunk_id=chunk_id,
+                chunk_index=chunk_index,
+                total_chunks=total_chunks,
+                finalize=resume_finalize,
+                combine_policy=combine_policy,
             )
-        except Exception:
-            self._normalizer.restore_profile(prior_prof)
-            self._scheduler.rollback_to(prior_sched, prior_rev)
-            self._gate.restore_baseline(prior_gate, prior_rev)
-            raise
-        if receipt.replayed:
-            self._normalizer.restore_profile(prior_prof)
-            self._scheduler.rollback_to(prior_sched, prior_rev)
-            self._gate.restore_baseline(prior_gate, prior_rev)
-        else:
-            self._normalizer.restore_profile(next_prof)
-        return {
-            "batch_key": receipt.batch_key, "revision_id": receipt.revision_id,
-            "replayed": receipt.replayed, "status": receipt.status,
-            "accepted_samples": sliced.audit.accepted,
-            "dropped_future_cip": sliced.audit.dropped_future_cip,
-            "dropped_flush_pad": sliced.audit.dropped_flush_pad,
-            "dropped_nonfinite": sliced.audit.dropped_nonfinite,
-            "reduction_digest": summary.reduction_digest,
-            "active_weights": list(self._scheduler.snapshot().active_weights),
-            "polyak_weights": list(self._scheduler.snapshot().polyak_weights),
-            "drift_alert": decision.alert_triggered,
-            "quarantined_housings": list(decision.quarantined_housings),
-        }
+
+        return self._commit_lot_canonical(
+            batch_key=batch_key,
+            raw_frames=raw_frames,
+            cutoff_ts=cutoff_ts,
+            expected_revision=expected_revision,
+            cip_stage=cip_stage,
+            committed_ts=committed_ts,
+        )
+
+    def start_resume_session(
+        self,
+        session_id: str,
+        cutoff_ts: int,
+        *,
+        batch_key: str | None = None,
+        expected_revision: int | None = None,
+        cip_stage: int = 0,
+        committed_ts: int = 0,
+        combine_policy: str = "auto",
+    ) -> dict[str, object]:
+        """Create or reopen a durable resumable ingest checkpoint session."""
+        session, _created = self.resume.start_session(
+            session_id=session_id,
+            batch_key=batch_key,
+            cutoff_ts=cutoff_ts,
+            expected_revision=expected_revision,
+            cip_stage=cip_stage,
+            committed_ts=committed_ts,
+            combine_policy=combine_policy,
+        )
+        return session
+
+    def ingest_resume_chunk(
+        self,
+        session_id: str,
+        frames: Iterable[PermeateFrame],
+        *,
+        chunk_id: str | None = None,
+        chunk_index: int | None = None,
+        total_chunks: int | None = None,
+    ) -> dict[str, object]:
+        """Persist one idempotent, order-independent checkpoint chunk."""
+        return self.resume.upload_chunk(
+            session_id, frames, chunk_id=chunk_id, chunk_index=chunk_index, total_chunks=total_chunks
+        )
+
+    def finalize_resume_session(
+        self,
+        session_id: str,
+        *,
+        combine_policy: str | None = None,
+    ) -> dict[str, object]:
+        """Reassemble all checkpointed chunks and produce the final estimate receipt."""
+        return self.resume.finalize(session_id, combine_policy=combine_policy)
+
+    def resume_commit(
+        self,
+        *,
+        session_id: str,
+        cutoff_ts: int,
+        frames: Iterable[PermeateFrame] = (),
+        batch_key: str | None = None,
+        expected_revision: int | None = None,
+        cip_stage: int = 0,
+        committed_ts: int = 0,
+        chunk_id: str | None = None,
+        chunk_index: int | None = None,
+        total_chunks: int | None = None,
+        finalize: bool = False,
+        combine_policy: str | None = None,
+    ) -> dict[str, object]:
+        """Convenience alias for the full resume-envelope flow (start/chunk/finalize)."""
+        return self.resume.handle_commit_envelope(
+            batch_key=batch_key,
+            raw_frames=frames,
+            cutoff_ts=cutoff_ts,
+            expected_revision=expected_revision,
+            cip_stage=cip_stage,
+            committed_ts=committed_ts,
+            session_id=session_id,
+            chunk_id=chunk_id,
+            chunk_index=chunk_index,
+            total_chunks=total_chunks,
+            finalize=finalize,
+            combine_policy=combine_policy,
+        )
+
+    # Domain-friendly aliases for the checkpoint operations.
+    commit_resume = resume_commit
+
+    def upload_resume_chunk(
+        self,
+        session_id: str,
+        frames: Iterable[PermeateFrame],
+        *,
+        chunk_id: str | None = None,
+        chunk_index: int | None = None,
+        total_chunks: int | None = None,
+    ) -> dict[str, object]:
+        """Alias of :meth:`ingest_resume_chunk`."""
+        return self.ingest_resume_chunk(
+            session_id, frames, chunk_id=chunk_id, chunk_index=chunk_index, total_chunks=total_chunks
+        )
+
+    def _commit_lot_canonical(
+        self,
+        batch_key: str,
+        raw_frames: Iterable[PermeateFrame],
+        cutoff_ts: int,
+        expected_revision: int,
+        cip_stage: int = 0,
+        committed_ts: int = 0,
+    ) -> dict[str, object]:
+        """Slice, scale, reduce, step, gate, and persist one canonical lot."""
+        with self._state_lock:
+            sliced = self._slicer.slice_lot(raw_frames, cutoff_ts=cutoff_ts)
+            # Flush placeholders / fully excluded resends must never create a
+            # formal revision or ledger row ("补发冲洗占位不得改动正式入账").
+            if sliced.audit.accepted == 0:
+                snap = self._scheduler.snapshot()
+                empty_summary = self._merger.reduce_samples(
+                    (), snap.active_weights, snap.active_bias, self.active_revision
+                )
+                return {
+                    "batch_key": batch_key,
+                    "revision_id": self.active_revision,
+                    "replayed": False,
+                    "status": "NO_ACCEPTED_FRAMES",
+                    "committed": False,
+                    "accepted_samples": 0,
+                    "total_received": sliced.audit.total_received,
+                    "dropped_future_cip": sliced.audit.dropped_future_cip,
+                    "dropped_flush_pad": sliced.audit.dropped_flush_pad,
+                    "dropped_nonfinite": sliced.audit.dropped_nonfinite,
+                    "dropped_invalid_meta": sliced.audit.dropped_invalid_meta,
+                    "dropped_duplicate": sliced.audit.dropped_duplicate,
+                    "reduction_digest": empty_summary.reduction_digest,
+                    "active_weights": list(self._scheduler.snapshot().active_weights),
+                    "polyak_weights": list(self._scheduler.snapshot().polyak_weights),
+                    "drift_alert": False,
+                    "quarantined_housings": list(self._gate.snapshot().quarantined_housings),
+                }
+            prior_prof, prior_sched, prior_gate = (
+                self._normalizer.active_profile, self._scheduler.snapshot(), self._gate.snapshot()
+            )
+            prior_rev = self.active_revision
+            next_prof = merge_scale_profiles(
+                prior_prof, self._normalizer.fit_profile(sliced.frames, prior_rev),
+                prior_rev + 1, self._config.min_variance_floor,
+            )
+            scaled = self._normalizer.transform_frames(sliced.frames, profile=_retag_profile(next_prof, prior_rev))
+            summary = self._merger.reduce_samples(scaled, prior_sched.active_weights, prior_sched.active_bias, prior_rev)
+            try:
+                self._scheduler.stage_summary(summary)
+                step = self._scheduler.commit_step(prior_rev + 1, cip_stage=cip_stage)
+                decision = self._gate.evaluate_summary(summary, prior_rev + 1)
+                receipt = self._store.commit_batch(
+                    batch_key, expected_revision, sliced.payload_digest, summary.sample_count,
+                    summary.to_dict(), step.snapshot.to_dict(), next_prof.to_dict(),
+                    self._gate.snapshot().to_dict(), committed_ts,
+                )
+            except Exception:
+                self._normalizer.restore_profile(prior_prof)
+                self._scheduler.rollback_to(prior_sched, prior_rev)
+                self._gate.restore_baseline(prior_gate, prior_rev)
+                raise
+            if receipt.replayed:
+                self._normalizer.restore_profile(prior_prof)
+                self._scheduler.rollback_to(prior_sched, prior_rev)
+                self._gate.restore_baseline(prior_gate, prior_rev)
+            else:
+                self._normalizer.restore_profile(next_prof)
+            return {
+                "batch_key": receipt.batch_key, "revision_id": receipt.revision_id,
+                "replayed": receipt.replayed, "status": receipt.status,
+                "accepted_samples": sliced.audit.accepted,
+                "dropped_future_cip": sliced.audit.dropped_future_cip,
+                "dropped_flush_pad": sliced.audit.dropped_flush_pad,
+                "dropped_nonfinite": sliced.audit.dropped_nonfinite,
+                "reduction_digest": summary.reduction_digest,
+                "active_weights": list(self._scheduler.snapshot().active_weights),
+                "polyak_weights": list(self._scheduler.snapshot().polyak_weights),
+                "drift_alert": decision.alert_triggered,
+                "quarantined_housings": list(decision.quarantined_housings),
+            }
 
     def withdraw_housing(
         self,

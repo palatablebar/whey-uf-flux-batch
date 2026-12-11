@@ -17,11 +17,12 @@ permeate_lot_slice
                    ├──► fouling_grad_sched
                    └──► gel_layer_gate
 
-membrane_wal_store (independent persistence ledger)
+membrane_wal_store (independent persistence ledger + ingest checkpoint tables)
 
+resumable_ingest ──► membrane_wal_store + pipeline commit path + CombineScopePlanner
 flux_parity_audit ──► all six operational modules
 pipeline          ──► coordinates operational modules + atomic rollback fencing
-http_api / cli    ──► pipeline + flux_parity_audit
+http_api / cli    ──► pipeline + resumable_ingest + flux_parity_audit
 ```
 
 Every subpackage exposes typed frozen dataclasses in `contracts.py` and cohesive stateful/stateless operations in `service.py`, re-exported via `__init__.py`.
@@ -34,6 +35,7 @@ Every subpackage exposes typed frozen dataclasses in `contracts.py` and cohesive
 4. **Revision-Fenced Polyak Accumulation (`fouling_grad_sched`)**: Micro-batch summaries accumulate into a staged integer gradient buffer and commit via norm-clipped, CIP-decayed steps with Polyak weight averaging. Rolling back a membrane revision atomically discards uncommitted staged buffers and restores checkpoint weights.
 5. **Stabilized Gel-Layer Drift Gate (`gel_layer_gate`)**: Housing fouling severities are converted to normalized weights by subtracting the maximum severity prior to exponentiation, preventing overflow on extreme fouled spikes and underflow on low-pressure runs. Median absolute deviation screening quarantines outlier housings before global drift aggregation.
 6. **WAL Ledger & Optimistic Concurrency (`membrane_wal_store`)**: All commits, withdrawals, and rollbacks execute inside SQLite `BEGIN IMMEDIATE` transactions with WAL journaling enabled. Each commit checks `expected_revision` and verifies `(batch_key, payload_digest)` idempotency.
+7. **Checkpoint Resume & System Combine Scope (`resumable_ingest`)**: Chunk envelopes are durably stored in `ingest_sessions`/`ingest_chunks` with per-`(session, chunk)` idempotency and survive process restart on a file-backed database. Finalization reassembles the canonical frame set and reuses the single-lot commit path, so concurrent/out-of-order chunks and restart produce the whole-batch digest and weights. Flush placeholders and zero-accepted finalizes never advance revisions or ledger counters. A deterministic `CombineScopePlanner` decides pooled (`combined`) versus per-skid (`separate`) accounting from sample coverage, CIP-window, feature/target regime-distance and variance-balance evidence; the decision and every basis check are serialized into the receipt (`docs/RESUME_CONTRACT.md`).
 
 ## 4. Phase-2 Evolution Roadmap
 

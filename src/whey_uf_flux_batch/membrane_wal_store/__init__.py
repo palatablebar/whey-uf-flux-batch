@@ -3,6 +3,10 @@
 from .contracts import (
     CommitReceipt,
     IdempotencyConflictError,
+    IngestSessionConflict,
+    IngestSessionError,
+    IngestSessionFinalized,
+    IngestSessionNotFound,
     LedgerStats,
     RevisionConflictError,
     RevisionNotFoundError,
@@ -15,6 +19,10 @@ from .service import MembraneWalStore
 __all__ = [
     "CommitReceipt",
     "IdempotencyConflictError",
+    "IngestSessionConflict",
+    "IngestSessionError",
+    "IngestSessionFinalized",
+    "IngestSessionNotFound",
     "LedgerStats",
     "MembraneWalStore",
     "RevisionConflictError",

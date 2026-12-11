@@ -45,10 +45,33 @@ Each incoming frame (`PermeateFrame`) represents one spiral-wound membrane housi
 |---|---|---|
 | `GET` | `/healthz` | Service health and active revision metadata |
 | `GET` | `/routes` | List all available HTTP routes |
-| `POST` | `/api/v1/membranes/commit` | Submit a telemetry batch for deterministic commit |
+| `POST` | `/api/v1/membranes/commit` | Submit a telemetry batch for deterministic commit; accepts a resume/chunk envelope (`session_id`/`resume_key`/`upload_id`, `chunk_index`, `total_chunks`, `final`) for checkpoint-continued ingestion |
+| `POST` | `/api/v1/membranes/ingest/sessions` | Create or idempotently reopen a durable resumable ingest session |
+| `POST` | `/api/v1/membranes/ingest/chunks` | Upload one idempotent, concurrency/out-of-order-safe chunk |
+| `POST` | `/api/v1/membranes/ingest/finalize` | Reassemble checkpointed chunks, run the system combine-scope decision, and return the estimate receipt with explicit basis |
+| `GET` | `/api/v1/membranes/ingest/sessions/{session_id}` | Inspect checkpoint progress, chunk coverage, and finalized receipt |
+| `POST` | `/api/v1/membranes/resume` | Unified resume envelope alias of the extended `/commit` interface |
 | `GET` | `/api/v1/membranes/state` | Query active weights, scale profile, drift status, and ledger counts |
 | `POST` | `/api/v1/membranes/rollback` | Roll back pipeline and ledger state to a historical revision |
 | `POST` | `/api/v1/membranes/parity` | Execute six-mode parity verification and return exact diff diagnostics |
+
+Resumable ingestion guarantees and the combine-scope receipt contract are
+specified in [RESUME_CONTRACT.md](RESUME_CONTRACT.md). Invariants:
+
+- Chunk checkpoints persist in `ingest_sessions`/`ingest_chunks` inside the
+  same SQLite WAL database; acknowledged chunks survive process restart and
+  are all included in the final estimate.
+- Finalization reassembles the canonical frame set and commits through the
+  same single-lot path, so concurrent/out-of-order chunk delivery yields the
+  identical `reduction_digest` and weights as the whole batch.
+- Re-sent flush placeholders (`is_flush_pad=true` and accepted aliases) are
+  masked before all math; a zero-accepted finalize returns
+  `NO_ACCEPTED_FRAMES`/`EMPTY` without creating a revision or commit row.
+- The system decides `combined` vs `separate` scope from deterministic
+  evidence (`sample_coverage`, `cip_cycle_window`,
+  `feature_regime_distance`, `feature_variance_balance`,
+  `target_regime_distance`); every receipt carries `combine.scope`,
+  `combine.decision`, and `combine.basis`.
 
 ## 5. CLI Interface
 

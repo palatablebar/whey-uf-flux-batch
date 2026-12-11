@@ -35,6 +35,32 @@ def assign_shard_index(
     return raw_int % num_shards
 
 
+def _raw_is_flush_pad(raw: Mapping[str, object]) -> bool:
+    """Recognize canonical flush masks and re-sent flush-placeholder aliases."""
+    if "is_flush_pad" in raw:
+        return bool(raw["is_flush_pad"])
+    for key in (
+        "flush_placeholder",
+        "is_flush_placeholder",
+        "flush_flag",
+        "is_placeholder",
+        "placeholder",
+        "is_flush",
+    ):
+        if key in raw:
+            return bool(raw[key])
+    kind = raw.get("frame_kind") if "frame_kind" in raw else raw.get("record_kind") if "record_kind" in raw else raw.get("kind")
+    if isinstance(kind, str) and kind.strip().lower().replace("-", "_") in {
+        "flush_pad",
+        "flush",
+        "flush_placeholder",
+        "placeholder",
+        "pad",
+    }:
+        return True
+    return False
+
+
 def frame_from_mapping(raw: Mapping[str, object]) -> PermeateFrame:
     """Parse a mapping (e.g., JSON object) into a typed PermeateFrame."""
     return PermeateFrame(
@@ -47,7 +73,7 @@ def frame_from_mapping(raw: Mapping[str, object]) -> PermeateFrame:
         protein_solids_pct=float(raw["protein_solids_pct"]),  # type: ignore[arg-type]
         feed_temp_c=float(raw["feed_temp_c"]),  # type: ignore[arg-type]
         flux_decay_lmh=float(raw["flux_decay_lmh"]),  # type: ignore[arg-type]
-        is_flush_pad=bool(raw.get("is_flush_pad", False)),
+        is_flush_pad=_raw_is_flush_pad(raw),
         housing_weight=float(raw.get("housing_weight", 1.0)),  # type: ignore[arg-type]
     )
 

@@ -36,6 +36,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("fault-replay", help="Run six-mode parity, rollback fencing, and withdrawal replay")
 
+    resume_p = sub.add_parser(
+        "resume-replay",
+        help="Replay flash-interruption resume, concurrent out-of-order chunks, flush-pad resend, and combine-scope decision",
+    )
+    resume_p.add_argument("--items", type=int, default=48, help="Synthetic frames for the parity scenario")
+
     serve_p = sub.add_parser("serve", help="Start standard-library ThreadingHTTPServer")
     serve_p.add_argument("--host", type=str, default="127.0.0.1", help="Bind host")
     serve_p.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -44,9 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _cmd_demo(count: int, db_path: str) -> dict[str, object]:
-    base_cfg = load_default_config()
-    cfg = PipelineConfig(
+def _build_pipeline_config(base_cfg: PipelineConfig, db_path: str) -> PipelineConfig:
+    """Project loaded defaults onto a runtime PipelineConfig with a DB override."""
+    return PipelineConfig(
         num_shards=base_cfg.num_shards,
         micro_batch_size=base_cfg.micro_batch_size,
         min_variance_floor=base_cfg.min_variance_floor,
@@ -57,7 +63,18 @@ def _cmd_demo(count: int, db_path: str) -> dict[str, object]:
         quarantine_mad_sigma=base_cfg.quarantine_mad_sigma,
         drift_alert_threshold=base_cfg.drift_alert_threshold,
         db_path=db_path,
+        combine_policy=base_cfg.combine_policy,
+        combine_min_samples_per_skid=base_cfg.combine_min_samples_per_skid,
+        combine_cip_window_seconds=base_cfg.combine_cip_window_seconds,
+        combine_feature_sigma=base_cfg.combine_feature_sigma,
+        combine_target_sigma=base_cfg.combine_target_sigma,
+        combine_variance_ratio_max=base_cfg.combine_variance_ratio_max,
     )
+
+
+def _cmd_demo(count: int, db_path: str) -> dict[str, object]:
+    base_cfg = load_default_config()
+    cfg = _build_pipeline_config(base_cfg, db_path)
     pipeline = WheyUfFluxPipeline(cfg)
     try:
         lot = generate_synthetic_uf_lot(count=max(8, count), seed=1514)
@@ -114,21 +131,16 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, object]]:
         exit_code = 0 if report.passed else 1
         return (exit_code, {"command": "fault-replay", **report.to_dict()})
 
+    if args.command == "resume-replay":
+        from whey_uf_flux_batch.resumable_ingest.replay import run_resume_replay
+
+        report = run_resume_replay(items=int(args.items))
+        return (0 if report.get("passed") else 1, report)
+
     if args.command == "serve":
         base_cfg = load_default_config()
         db_path = args.db_path if args.db_path is not None else base_cfg.db_path
-        cfg = PipelineConfig(
-            num_shards=base_cfg.num_shards,
-            micro_batch_size=base_cfg.micro_batch_size,
-            min_variance_floor=base_cfg.min_variance_floor,
-            base_learning_rate=base_cfg.base_learning_rate,
-            cip_decay_rate=base_cfg.cip_decay_rate,
-            max_grad_norm=base_cfg.max_grad_norm,
-            polyak_window=base_cfg.polyak_window,
-            quarantine_mad_sigma=base_cfg.quarantine_mad_sigma,
-            drift_alert_threshold=base_cfg.drift_alert_threshold,
-            db_path=db_path,
-        )
+        cfg = _build_pipeline_config(base_cfg, db_path)
         pipeline = WheyUfFluxPipeline(cfg)
         server = create_http_server(args.host, args.port, pipeline)
         try:

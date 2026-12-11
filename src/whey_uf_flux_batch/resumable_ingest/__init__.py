@@ -1,0 +1,57 @@
+"""Checkpoint-resumable ingestion with system-decided skid combine scope."""
+
+from .contracts import (
+    COMBINE_RULE_VERSION,
+    DECISION_AS_SUBMITTED,
+    DECISION_COMBINED,
+    DECISION_EMPTY,
+    DECISION_FORCE_COMBINED,
+    DECISION_FORCE_SEPARATE,
+    DECISION_SEPARATE,
+    DECISION_SINGLE,
+    POLICY_AUTO,
+    POLICY_AS_SUBMITTED,
+    POLICY_COMBINED,
+    POLICY_SEPARATE,
+    SCOPE_COMBINED,
+    SCOPE_EMPTY,
+    SCOPE_SEPARATE,
+    SCOPE_SINGLE,
+    BasisCheck,
+    CombinePlan,
+    ResumeEnvelope,
+    ResumeSessionError,
+    SkidScopeReport,
+)
+from .planner import CombineScopePlanner, CombineScopeThresholds
+from .service import ResumableIngestService
+from .transport import extract_resume_envelope, normalize_combine_policy
+
+__all__ = [
+    "COMBINE_RULE_VERSION",
+    "DECISION_AS_SUBMITTED",
+    "DECISION_COMBINED",
+    "DECISION_EMPTY",
+    "DECISION_FORCE_COMBINED",
+    "DECISION_FORCE_SEPARATE",
+    "DECISION_SEPARATE",
+    "DECISION_SINGLE",
+    "POLICY_AUTO",
+    "POLICY_AS_SUBMITTED",
+    "POLICY_COMBINED",
+    "POLICY_SEPARATE",
+    "SCOPE_COMBINED",
+    "SCOPE_EMPTY",
+    "SCOPE_SEPARATE",
+    "SCOPE_SINGLE",
+    "BasisCheck",
+    "CombinePlan",
+    "CombineScopePlanner",
+    "CombineScopeThresholds",
+    "ResumableIngestService",
+    "ResumeEnvelope",
+    "ResumeSessionError",
+    "SkidScopeReport",
+    "extract_resume_envelope",
+    "normalize_combine_policy",
+]
